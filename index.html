@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>工地水印相機</title>
+<link rel="manifest" href="manifest.json">
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #111; color: #fff; }
+.app { max-width: 480px; margin: 0 auto; padding: 10px; }
+h1 { font-size: 1.4em; text-align: center; margin: 8px 0; }
+.section { background: #222; border-radius: 12px; padding: 12px; margin-bottom: 12px; }
+label { display: block; margin: 6px 0 2px; font-size: 0.9em; color: #aaa; }
+input, select, button { width: 100%; padding: 10px; border-radius: 8px; border: none; font-size: 1em; }
+input[type="text"], input[type="number"], select { background: #333; color: #fff; }
+button { background: #007AFF; color: #fff; font-weight: bold; margin-top: 8px; }
+button.secondary { background: #555; }
+video, canvas { width: 100%; border-radius: 8px; background: #000; }
+.controls { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.preview { margin-top: 10px; }
+.gallery { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+.gallery img { width: 100%; border-radius: 4px; }
+.status { font-size: 0.85em; color: #0f0; text-align: center; min-height: 1.2em; }
+</style>
+</head>
+<body>
+<div class="app">
+  <h1>工地水印相機</h1>
+  
+  <div class="section">
+    <video id="video" autoplay playsinline></video>
+    <div class="controls">
+      <button id="startCam">開啟相機</button>
+      <button id="capture">拍照</button>
+    </div>
+    <label>解像度</label>
+    <select id="resolution">
+      <option value="1920">高 (約 1920px)</option>
+      <option value="1280" selected>中 (約 1280px)</option>
+      <option value="800">低 (約 800px)</option>
+    </select>
+    <label>檔案品質 (JPEG)</label>
+    <input type="range" id="quality" min="0.3" max="1" step="0.1" value="0.8">
+    <span id="qualityVal">0.8</span>
+  </div>
+
+  <div class="section">
+    <h3>水印設定</h3>
+    <label>Project No.</label>
+    <input type="text" id="project" placeholder="例: B31701">
+    <label>Room No.</label>
+    <input type="text" id="room" placeholder="例: R101">
+    <label>自訂文字</label>
+    <input type="text" id="customText" placeholder="額外水印文字">
+    <label>位置</label>
+    <select id="position">
+      <option value="bottom-right">右下</option>
+      <option value="bottom-left">左下</option>
+      <option value="top-right">右上</option>
+      <option value="top-left">左上</option>
+      <option value="center">中央</option>
+    </select>
+    <label>字體大小</label>
+    <input type="range" id="fontSize" min="16" max="80" value="32">
+    <label>顏色</label>
+    <input type="color" id="color" value="#ffffff">
+    <label>透明度</label>
+    <input type="range" id="opacity" min="0.3" max="1" step="0.1" value="0.8">
+    <label>包含日期時間</label>
+    <input type="checkbox" id="includeDate" checked>
+  </div>
+
+  <div class="section">
+    <h3>檔案名稱</h3>
+    <label>模式</label>
+    <select id="nameMode">
+      <option value="watermark">用水印內容</option>
+      <option value="custom">自訂</option>
+      <option value="timestamp">時間戳</option>
+    </select>
+    <label>自訂檔名模板 (可用 {project} {room} {date} {time})</label>
+    <input type="text" id="nameTemplate" value="{project}_{room}_{date}_{time}">
+  </div>
+
+  <div class="section">
+    <h3>從 Google Sheet 載入</h3>
+    <label>公開 CSV 連結 (檔案 > 共用 > 發佈到網路 > CSV)</label>
+    <input type="text" id="sheetUrl" placeholder="https://docs.google.com/spreadsheets/d/.../pub?output=csv">
+    <button id="loadSheet" class="secondary">載入 Project / Room</button>
+    <select id="projectSelect"></select>
+    <select id="roomSelect"></select>
+  </div>
+
+  <div class="section">
+    <h3>自訂相簿</h3>
+    <label>相簿名稱</label>
+    <input type="text" id="album" placeholder="例: 2026-12-04 工地">
+    <button id="saveAlbum">儲存到相簿並下載</button>
+  </div>
+
+  <canvas id="canvas" style="display:none;"></canvas>
+  <div id="status" class="status"></div>
+  <div class="preview" id="preview"></div>
+  <div class="gallery" id="gallery"></div>
+</div>
+
+<script>
+const video = document.getElementById('video');
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+let stream = null;
+let photos = JSON.parse(localStorage.getItem('sitePhotos') || '[]');
+
+function setStatus(msg) { document.getElementById('status').textContent = msg; }
+
+document.getElementById('quality').oninput = e => {
+  document.getElementById('qualityVal').textContent = e.target.value;
+};
+
+document.getElementById('startCam').onclick = async () => {
+  try {
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    const res = parseInt(document.getElementById('resolution').value);
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'environment', width: { ideal: res }, height: { ideal: res * 0.75 } },
+      audio: false
+    });
+    video.srcObject = stream;
+    setStatus('相機已開啟');
+  } catch (e) {
+    setStatus('無法開啟相機: ' + e.message);
+  }
+};
+
+function getWatermarkText() {
+  const project = document.getElementById('project').value || document.getElementById('projectSelect').value || '';
+  const room = document.getElementById('room').value || document.getElementById('roomSelect').value || '';
+  const custom = document.getElementById('customText').value;
+  const includeDate = document.getElementById('includeDate').checked;
+  const now = new Date();
+  const date = now.toLocaleDateString('zh-HK');
+  const time = now.toLocaleTimeString('zh-HK', { hour12: false });
+  let lines = [];
+  if (project) lines.push('Project: ' + project);
+  if (room) lines.push('Room: ' + room);
+  if (custom) lines.push(custom);
+  if (includeDate) lines.push(date + ' ' + time);
+  return { lines, project, room, date, time };
+}
+
+function generateFilename() {
+  const { project, room, date, time } = getWatermarkText();
+  const mode = document.getElementById('nameMode').value;
+  const template = document.getElementById('nameTemplate').value;
+  const safe = s => (s || 'photo').replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]/g, '_');
+  if (mode === 'timestamp') return `photo_${Date.now()}.jpg`;
+  if (mode === 'custom') {
+    return template
+      .replace('{project}', safe(project))
+      .replace('{room}', safe(room))
+      .replace('{date}', date.replace(/\//g, '-'))
+      .replace('{time}', time.replace(/:/g, '-')) + '.jpg';
+  }
+  return `${safe(project)}_${safe(room)}_${date.replace(/\//g, '-')}_${time.replace(/:/g, '-')}.jpg`;
+}
+
+document.getElementById('capture').onclick = () => {
+  if (!video.srcObject) { setStatus('請先開啟相機'); return; }
+  const maxW = parseInt(document.getElementById('resolution').value);
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  let w = vw, h = vh;
+  if (w > maxW) { h = h * maxW / w; w = maxW; }
+  canvas.width = w;
+  canvas.height = h;
+  ctx.drawImage(video, 0, 0, w, h);
+
+  const { lines } = getWatermarkText();
+  const fontSize = parseInt(document.getElementById('fontSize').value);
+  const color = document.getElementById('color').value;
+  const opacity = parseFloat(document.getElementById('opacity').value);
+  const pos = document.getElementById('position').value;
+  ctx.font = `bold ${fontSize}px Arial`;
+  ctx.fillStyle = color;
+  ctx.globalAlpha = opacity;
+  const lineHeight = fontSize + 8;
+  const textWidth = Math.max(...lines.map(l => ctx.measureText(l).width));
+  let x, y;
+  if (pos.includes('right')) x = w - textWidth - 20;
+  else if (pos.includes('left')) x = 20;
+  else x = (w - textWidth) / 2;
+  if (pos.includes('bottom')) y = h - 20 - (lines.length - 1) * lineHeight;
+  else if (pos.includes('top')) y = 40;
+  else y = h / 2;
+  lines.forEach((line, i) => {
+    ctx.fillText(line, x, y + i * lineHeight);
+  });
+  ctx.globalAlpha = 1;
+
+  const quality = parseFloat(document.getElementById('quality').value);
+  canvas.toBlob(blob => {
+    const url = URL.createObjectURL(blob);
+    const filename = generateFilename();
+    const album = document.getElementById('album').value || 'default';
+    const photo = { url, filename, album, timestamp: Date.now() };
+    photos.unshift(photo);
+    localStorage.setItem('sitePhotos', JSON.stringify(photos.slice(0, 50)));
+    showPreview(url, filename);
+    renderGallery();
+    setStatus('已拍照: ' + filename);
+  }, 'image/jpeg', quality);
+};
+
+function showPreview(url, filename) {
+  const div = document.getElementById('preview');
+  div.innerHTML = `<img src="${url}" style="width:100%"><br><small>${filename}</small>`;
+}
+
+function renderGallery() {
+  const gal = document.getElementById('gallery');
+  gal.innerHTML = photos.slice(0, 9).map(p => 
+    `<img src="${p.url}" title="${p.filename} [${p.album}]">`
+  ).join('');
+}
+
+document.getElementById('saveAlbum').onclick = () => {
+  if (!photos.length) { setStatus('沒有相片'); return; }
+  const latest = photos[0];
+  const a = document.createElement('a');
+  a.href = latest.url;
+  a.download = latest.filename;
+  a.click();
+  setStatus('已下載: ' + latest.filename);
+};
+
+document.getElementById('loadSheet').onclick = async () => {
+  const url = document.getElementById('sheetUrl').value.trim();
+  if (!url) { setStatus('請輸入 CSV 連結'); return; }
+  try {
+    const res = await fetch(url);
+    const text = await res.text();
+    const lines = text.split('\n').filter(l => l.trim());
+    const projects = new Set();
+    const rooms = new Set();
+    lines.slice(1).forEach(line => {
+      const [p, r] = line.split(',').map(s => s.trim().replace(/"/g, ''));
+      if (p) projects.add(p);
+      if (r) rooms.add(r);
+    });
+    const pSel = document.getElementById('projectSelect');
+    const rSel = document.getElementById('roomSelect');
+    pSel.innerHTML = '<option value="">選擇 Project</option>' + [...projects].map(p => `<option>${p}</option>`).join('');
+    rSel.innerHTML = '<option value="">選擇 Room</option>' + [...rooms].map(r => `<option>${r}</option>`).join('');
+    pSel.onchange = () => document.getElementById('project').value = pSel.value;
+    rSel.onchange = () => document.getElementById('room').value = rSel.value;
+    setStatus(`已載入 ${projects.size} 個 Project, ${rooms.size} 個 Room`);
+  } catch (e) {
+    setStatus('載入失敗: ' + e.message);
+  }
+};
+
+renderGallery();
+</script>
+</body>
+</html>
