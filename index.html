@@ -7,6 +7,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>工地水印相機</title>
 <link rel="manifest" href="manifest.json">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 <style>
 * { box-sizing: border-box; }
 body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #111; color: #fff; }
@@ -18,12 +19,15 @@ input, select, button { width: 100%; padding: 10px; border-radius: 8px; border: 
 input[type="text"], input[type="number"], select { background: #333; color: #fff; }
 button { background: #007AFF; color: #fff; font-weight: bold; margin-top: 8px; }
 button.secondary { background: #555; }
+button.danger { background: #d32f2f; }
 video, canvas { width: 100%; border-radius: 8px; background: #000; }
 .controls { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.batch-controls { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
 .preview { margin-top: 10px; }
 .gallery { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
 .gallery img { width: 100%; border-radius: 4px; }
 .status { font-size: 0.85em; color: #0f0; text-align: center; min-height: 1.2em; }
+.batch-info { font-size: 0.9em; color: #aaa; text-align: center; margin: 8px 0; }
 </style>
 </head>
 <body>
@@ -34,7 +38,7 @@ video, canvas { width: 100%; border-radius: 8px; background: #000; }
     <video id="video" autoplay playsinline></video>
     <div class="controls">
       <button id="startCam">開啟相機</button>
-      <button id="capture">拍照（自動儲存）</button>
+      <button id="capture">加入本批次</button>
     </div>
     <label>解像度</label>
     <select id="resolution">
@@ -95,15 +99,19 @@ video, canvas { width: 100%; border-radius: 8px; background: #000; }
   </div>
 
   <div class="section">
-    <h3>儲存設定</h3>
-    <p style="font-size:0.9em; color:#aaa;">拍照後會自動嘗試儲存到相簿（iOS 會出現分享選單，請選「儲存圖片」或「加入相簿」）。</p>
-    <button id="saveLatest" class="secondary">重新儲存最新相片</button>
+    <h3>本批次相片</h3>
+    <div class="batch-info" id="batchInfo">尚未拍照（0 張）</div>
+    <div class="gallery" id="batchGallery"></div>
+    <div class="batch-controls">
+      <button id="saveBatchShare">分享整批（儲存到相簿）</button>
+      <button id="saveBatchZip" class="secondary">下載 ZIP 檔</button>
+    </div>
+    <button id="clearBatch" class="danger">清除本批次</button>
+    <p style="font-size:0.85em; color:#aaa; margin-top:8px;">拍照後先加入批次，再一次過儲存整批。iOS 分享時請選「儲存圖片」。</p>
   </div>
 
   <canvas id="canvas" style="display:none;"></canvas>
   <div id="status" class="status"></div>
-  <div class="preview" id="preview"></div>
-  <div class="gallery" id="gallery"></div>
 </div>
 
 <script>
@@ -111,9 +119,17 @@ const video = document.getElementById('video');
 const canvas = document.getElementById('canvas');
 const ctx = canvas.getContext('2d');
 let stream = null;
-let photos = JSON.parse(localStorage.getItem('sitePhotos') || '[]');
+let batch = []; // {blob, filename, url}
 
 function setStatus(msg) { document.getElementById('status').textContent = msg; }
+
+function updateBatchUI() {
+  document.getElementById('batchInfo').textContent = `本批次：${batch.length} 張相片`;
+  const gal = document.getElementById('batchGallery');
+  gal.innerHTML = batch.slice(0, 9).map(p => 
+    `<img src="${p.url}" title="${p.filename}">`
+  ).join('');
+}
 
 document.getElementById('quality').oninput = e => {
   document.getElementById('qualityVal').textContent = e.target.value;
@@ -166,36 +182,6 @@ function generateFilename() {
   return `${safe(project)}_${safe(room)}_${date.replace(/\//g, '-')}_${time.replace(/:/g, '-')}.jpg`;
 }
 
-async function autoSavePhoto(blob, filename) {
-  const file = new File([blob], filename, { type: 'image/jpeg' });
-  // Prefer Web Share API (works well on iOS for saving to Photos)
-  if (navigator.canShare && navigator.canShare({ files: [file] })) {
-    try {
-      await navigator.share({
-        files: [file],
-        title: filename,
-        text: '工地相片'
-      });
-      setStatus('已分享/儲存: ' + filename);
-      return;
-    } catch (err) {
-      if (err.name !== 'AbortError') {
-        console.warn('Share failed:', err);
-      }
-    }
-  }
-  // Fallback: automatic download
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-  setStatus('已自動下載: ' + filename);
-}
-
 document.getElementById('capture').onclick = () => {
   if (!video.srcObject) { setStatus('請先開啟相機'); return; }
   const maxW = parseInt(document.getElementById('resolution').value);
@@ -230,47 +216,64 @@ document.getElementById('capture').onclick = () => {
   ctx.globalAlpha = 1;
 
   const quality = parseFloat(document.getElementById('quality').value);
-  canvas.toBlob(async (blob) => {
+  canvas.toBlob((blob) => {
     if (!blob) { setStatus('拍照失敗'); return; }
     const url = URL.createObjectURL(blob);
     const filename = generateFilename();
-    const album = 'default';
-    const photo = { url, filename, album, timestamp: Date.now(), blob }; // keep blob for re-save
-    photos.unshift(photo);
-    // Don't store blob in localStorage (too big)
-    const toStore = photos.slice(0, 20).map(p => ({ url: p.url, filename: p.filename, album: p.album, timestamp: p.timestamp }));
-    localStorage.setItem('sitePhotos', JSON.stringify(toStore));
-    showPreview(url, filename);
-    renderGallery();
-    setStatus('正在儲存...');
-    await autoSavePhoto(blob, filename);
+    batch.unshift({ blob, filename, url });
+    updateBatchUI();
+    setStatus(`已加入批次：${filename}（共 ${batch.length} 張）`);
   }, 'image/jpeg', quality);
 };
 
-function showPreview(url, filename) {
-  const div = document.getElementById('preview');
-  div.innerHTML = `<img src="${url}" style="width:100%"><br><small>${filename}</small>`;
-}
-
-function renderGallery() {
-  const gal = document.getElementById('gallery');
-  gal.innerHTML = photos.slice(0, 9).map(p => 
-    `<img src="${p.url}" title="${p.filename}">`
-  ).join('');
-}
-
-document.getElementById('saveLatest').onclick = async () => {
-  if (!photos.length) { setStatus('沒有相片'); return; }
-  const latest = photos[0];
-  // Re-create blob if needed from url is hard; better to keep recent blobs or re-fetch
-  // For simplicity, re-trigger download from the object URL if available
-  if (latest.url) {
-    const a = document.createElement('a');
-    a.href = latest.url;
-    a.download = latest.filename;
-    a.click();
-    setStatus('已重新下載: ' + latest.filename);
+document.getElementById('saveBatchShare').onclick = async () => {
+  if (!batch.length) { setStatus('批次空的'); return; }
+  const files = batch.map(p => new File([p.blob], p.filename, { type: 'image/jpeg' }));
+  if (navigator.canShare && navigator.canShare({ files })) {
+    try {
+      await navigator.share({
+        files: files,
+        title: `工地相片批次 (${batch.length}張)`,
+        text: '工地水印相片'
+      });
+      setStatus(`已分享 ${batch.length} 張相片`);
+      return;
+    } catch (err) {
+      if (err.name !== 'AbortError') {
+        console.warn('Multi-share failed:', err);
+        setStatus('分享失敗，請試下載 ZIP');
+      }
+      return;
+    }
   }
+  setStatus('此瀏覽器不支援多檔分享，請用下載 ZIP');
+};
+
+document.getElementById('saveBatchZip').onclick = async () => {
+  if (!batch.length) { setStatus('批次空的'); return; }
+  setStatus('正在生成 ZIP...');
+  const zip = new JSZip();
+  batch.forEach(p => {
+    zip.file(p.filename, p.blob);
+  });
+  const zipBlob = await zip.generateAsync({ type: 'blob' });
+  const zipName = `site-photos-${new Date().toISOString().slice(0,19).replace(/[:T]/g,'-')}.zip`;
+  const url = URL.createObjectURL(zipBlob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = zipName;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  setStatus(`已下載 ZIP：${zipName}（${batch.length} 張）`);
+};
+
+document.getElementById('clearBatch').onclick = () => {
+  batch.forEach(p => URL.revokeObjectURL(p.url));
+  batch = [];
+  updateBatchUI();
+  setStatus('已清除批次');
 };
 
 document.getElementById('loadSheet').onclick = async () => {
@@ -299,7 +302,7 @@ document.getElementById('loadSheet').onclick = async () => {
   }
 };
 
-renderGallery();
+updateBatchUI();
 </script>
 </body>
 </html>
