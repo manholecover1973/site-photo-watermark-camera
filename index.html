@@ -34,7 +34,7 @@ video, canvas { width: 100%; border-radius: 8px; background: #000; }
     <video id="video" autoplay playsinline></video>
     <div class="controls">
       <button id="startCam">開啟相機</button>
-      <button id="capture">拍照</button>
+      <button id="capture">拍照（自動儲存）</button>
     </div>
     <label>解像度</label>
     <select id="resolution">
@@ -95,10 +95,9 @@ video, canvas { width: 100%; border-radius: 8px; background: #000; }
   </div>
 
   <div class="section">
-    <h3>自訂相簿</h3>
-    <label>相簿名稱</label>
-    <input type="text" id="album" placeholder="例: 2026-12-04 工地">
-    <button id="saveAlbum">儲存到相簿並下載</button>
+    <h3>儲存設定</h3>
+    <p style="font-size:0.9em; color:#aaa;">拍照後會自動嘗試儲存到相簿（iOS 會出現分享選單，請選「儲存圖片」或「加入相簿」）。</p>
+    <button id="saveLatest" class="secondary">重新儲存最新相片</button>
   </div>
 
   <canvas id="canvas" style="display:none;"></canvas>
@@ -167,6 +166,36 @@ function generateFilename() {
   return `${safe(project)}_${safe(room)}_${date.replace(/\//g, '-')}_${time.replace(/:/g, '-')}.jpg`;
 }
 
+async function autoSavePhoto(blob, filename) {
+  const file = new File([blob], filename, { type: 'image/jpeg' });
+  // Prefer Web Share API (works well on iOS for saving to Photos)
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try {
+      await navigator.share({
+        files: [file],
+        title: filename,
+        text: '工地相片'
+      });
+      setStatus('已分享/儲存: ' + filename);
+      return;
+    } catch (err) {
+      if (err.name !== 'AbortError') {
+        console.warn('Share failed:', err);
+      }
+    }
+  }
+  // Fallback: automatic download
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setStatus('已自動下載: ' + filename);
+}
+
 document.getElementById('capture').onclick = () => {
   if (!video.srcObject) { setStatus('請先開啟相機'); return; }
   const maxW = parseInt(document.getElementById('resolution').value);
@@ -201,16 +230,20 @@ document.getElementById('capture').onclick = () => {
   ctx.globalAlpha = 1;
 
   const quality = parseFloat(document.getElementById('quality').value);
-  canvas.toBlob(blob => {
+  canvas.toBlob(async (blob) => {
+    if (!blob) { setStatus('拍照失敗'); return; }
     const url = URL.createObjectURL(blob);
     const filename = generateFilename();
-    const album = document.getElementById('album').value || 'default';
-    const photo = { url, filename, album, timestamp: Date.now() };
+    const album = 'default';
+    const photo = { url, filename, album, timestamp: Date.now(), blob }; // keep blob for re-save
     photos.unshift(photo);
-    localStorage.setItem('sitePhotos', JSON.stringify(photos.slice(0, 50)));
+    // Don't store blob in localStorage (too big)
+    const toStore = photos.slice(0, 20).map(p => ({ url: p.url, filename: p.filename, album: p.album, timestamp: p.timestamp }));
+    localStorage.setItem('sitePhotos', JSON.stringify(toStore));
     showPreview(url, filename);
     renderGallery();
-    setStatus('已拍照: ' + filename);
+    setStatus('正在儲存...');
+    await autoSavePhoto(blob, filename);
   }, 'image/jpeg', quality);
 };
 
@@ -222,18 +255,22 @@ function showPreview(url, filename) {
 function renderGallery() {
   const gal = document.getElementById('gallery');
   gal.innerHTML = photos.slice(0, 9).map(p => 
-    `<img src="${p.url}" title="${p.filename} [${p.album}]">`
+    `<img src="${p.url}" title="${p.filename}">`
   ).join('');
 }
 
-document.getElementById('saveAlbum').onclick = () => {
+document.getElementById('saveLatest').onclick = async () => {
   if (!photos.length) { setStatus('沒有相片'); return; }
   const latest = photos[0];
-  const a = document.createElement('a');
-  a.href = latest.url;
-  a.download = latest.filename;
-  a.click();
-  setStatus('已下載: ' + latest.filename);
+  // Re-create blob if needed from url is hard; better to keep recent blobs or re-fetch
+  // For simplicity, re-trigger download from the object URL if available
+  if (latest.url) {
+    const a = document.createElement('a');
+    a.href = latest.url;
+    a.download = latest.filename;
+    a.click();
+    setStatus('已重新下載: ' + latest.filename);
+  }
 };
 
 document.getElementById('loadSheet').onclick = async () => {
